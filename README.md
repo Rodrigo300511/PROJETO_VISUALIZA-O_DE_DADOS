@@ -1,27 +1,31 @@
-# Pipeline ETL — PNAD Contínua (IBGE)
+# Pipeline ETL — PNAD Contínua + Educação (IBGE / INEP)
 
-Pipeline completo de engenharia de dados para indicadores de empregabilidade da PNAD Contínua Trimestral do IBGE, com orquestração via Prefect, armazenamento no MongoDB Atlas, interface Streamlit e servidor MCP para consultas em linguagem natural via Claude.
+Pipeline completo de engenharia de dados para indicadores de empregabilidade da PNAD Contínua Trimestral do IBGE e indicadores educacionais do IDEB (INEP/MEC), com orquestração via Prefect, armazenamento no MongoDB Atlas, interface Streamlit analítica e servidor MCP para consultas em linguagem natural.
 
 ---
 
 ## Arquitetura
 
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│                    ARQUITETURA MEDALHÃO                          │
-│                                                                  │
-│  API IBGE  →  [BRONZE]  →  [SILVER]  →  [GOLD]                  │
-│              Raw JSON     Docs curados  Agregados analíticos     │
-│              MongoDB       MongoDB       SQLite (relacional)     │
-└──────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────┐
+│                      ARQUITETURA MEDALHÃO                            │
+│                                                                      │
+│  API IBGE  →  [BRONZE]  →  [SILVER]  →  [GOLD]                      │
+│              Raw JSON     Docs curados  Star schema (SQLite)         │
+│              MongoDB       MongoDB                                   │
+│                                                                      │
+│  INEP Excel ──────────────────────────→  [GOLD]                     │
+│              (download direto)           Mart analítico (SQLite)     │
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Camadas
 | Camada | Descrição | Destino |
 |--------|-----------|---------|
-| **Bronze** | JSON bruto da API, sem modificações | MongoDB Atlas (`bronze_*`) |
-| **Silver** | Documentos normalizados, tipados, sem nulos | MongoDB Atlas (`silver_*`) |
-| **Gold** | Agregados analíticos prontos para consumo | SQLite local (`pnad_gold.db`) |
+| **Bronze** | JSON bruto da API IBGE, sem modificações | MongoDB Atlas |
+| **Silver** | Documentos normalizados, tipados, sem nulos | MongoDB Atlas |
+| **Gold PNAD** | Star schema relacional pronto para SQL analytics | SQLite (`pnad_gold.db`) |
+| **Gold Educação** | Mart educação × empregabilidade por município | SQLite (`pnad_gold.db`) |
 
 ---
 
@@ -29,26 +33,27 @@ Pipeline completo de engenharia de dados para indicadores de empregabilidade da 
 
 ```
 pnad_etl/
-├── src/
-│   ├── extract/
-│   │   ├── __init__.py
-│   │   ├── base_extractor.py      # Classe base abstrata
-│   │   └── ibge_extractor.py      # Cliente IBGE com retry/paginação
-│   ├── transform/
-│   │   ├── __init__.py
-│   │   └── pnad_transformer.py    # Normalização + enriquecimento
-│   ├── load/
-│   │   ├── __init__.py
-│   │   ├── base_loader.py         # Interface abstrata de loader
-│   │   ├── mongo_loader.py        # Upsert idempotente no Atlas
-│   │   └── sqlite_loader.py       # Camada Gold relacional
-│   └── mcp/
-│       └── mcp_server.py          # Servidor MCP com FastMCP
-├── pipeline.py                    # Flow Prefect (ETL orquestrado)
-├── app.py                         # Interface Streamlit
-├── .env.example                   # Template de variáveis de ambiente
+├── pipeline.py                    # Flow Prefect — ETL PNAD Contínua (IBGE)
+├── pipeline_educacao.py           # Flow Prefect — ETL IDEB (INEP/MEC)
+├── app.py                         # Interface Streamlit (3 abas)
+├── pnad_gold.db                   # SQLite — camada Gold unificada
+├── .env.example
 ├── requirements.txt
-└── README.md
+└── src/
+    ├── extract/
+    │   ├── base_extractor.py      # ABC: interface para extractors
+    │   ├── ibge_extractor.py      # Cliente IBGE API v3 com retry/backoff
+    │   └── inep_extractor.py      # Download IDEB + Censo Escolar (INEP)
+    ├── transform/
+    │   ├── pnad_transformer.py    # Normalização PNAD + geração de chave única
+    │   └── educacao_transformer.py # Consolida IDEB EF1 + EF2 + EM em documentos Gold
+    ├── load/
+    │   ├── base_loader.py         # ABC: interface para loaders
+    │   ├── mongo_loader.py        # Upsert bulk no MongoDB (Bronze + Silver)
+    │   ├── sqlite_loader.py       # INSERT OR REPLACE — Gold PNAD
+    │   └── educacao_loader.py     # INSERT OR REPLACE — Gold Educação + mart
+    └── mcp/
+        └── mcp_server.py          # FastMCP: ferramentas PNAD + Educação para IA
 ```
 
 ---
@@ -66,18 +71,14 @@ cp .env.example .env
 # Edite o .env com suas credenciais MongoDB Atlas
 ```
 
-### 3. Executar o pipeline manualmente
+### 3. Executar o pipeline PNAD
 ```bash
 python pipeline.py
 ```
 
-### 4. Agendar execução trimestral (Prefect)
+### 4. Executar o pipeline de Educação (IDEB)
 ```bash
-# Inicia o servidor Prefect local
-prefect server start
-
-# Em outro terminal, cria o deployment agendado
-python pipeline.py --deploy
+python pipeline_educacao.py
 ```
 
 ### 5. Iniciar a interface Streamlit
@@ -92,20 +93,26 @@ python src/mcp/mcp_server.py
 
 ---
 
-## Estratégia de Upsert (Idempotência)
+## Pipelines
 
-Cada documento Silver possui uma `chave_unica` composta por:
-```
-MD5({periodo_raw}_{uf_codigo}_{variavel_codigo}_{sexo_codigo})
-```
-O loader executa `update_one(..., upsert=True)` com essa chave, garantindo que reexecuções do pipeline nunca duplicam dados.
+### Pipeline PNAD (`pipeline.py`)
+Extrai trimestralmente indicadores de mercado de trabalho da API IBGE Agregados v3 (tabela 4093):
+- **Variáveis**: desocupação (4099), informalidade (12466), participação (4096)
+- **Granularidade**: estadual (todas as UFs + Brasil)
+- **Fluxo**: `extract → transform → load Bronze → load Silver → load Gold`
+
+### Pipeline Educação (`pipeline_educacao.py`)
+Baixa e processa os dados do IDEB do portal do INEP para municípios de Pernambuco:
+- **Fontes**: planilhas Excel públicas do INEP (Anos Iniciais, Anos Finais, Ensino Médio)
+- **Série histórica**: 2005 – 2023 (bienal)
+- **Fluxo**: `extract IDEB → extract Censo Escolar → transform → load Gold + mart`
+- **Nota**: o INEP utiliza certificado ICP-Brasil; o extrator desabilita verificação SSL apenas para `download.inep.gov.br`
 
 ---
 
-## Schema Gold (SQLite)
+## Schema Gold (SQLite — `pnad_gold.db`)
 
-O SQLite segue um modelo estrela com três tabelas:
-
+### Tabelas PNAD
 ```sql
 dim_variavel (variavel_codigo PK, variavel, unidade)
 dim_uf       (uf_codigo PK, uf, nivel_territorial)
@@ -115,48 +122,71 @@ fato_pnad    (chave_unica PK,
               periodo, sexo_codigo, sexo, valor REAL, unidade, data_carga)
 ```
 
-**Estado atual do banco (`pnad_gold.db`):**
-| Tabela | Linhas |
-|---|---|
-| `dim_variavel` | 3 |
-| `dim_uf` | 28 (27 UFs + Brasil) |
-| `fato_pnad` | 11.160 |
+### Tabelas Educação
+```sql
+dim_municipio  (municipio_codigo PK, municipio, uf)
+fato_educacao  (chave_unica PK, municipio_codigo FK,
+                rede, segmento, ano, ideb, meta_ideb,
+                taxa_aprovacao, taxa_reprovacao, taxa_abandono, ...)
+
+mart_educacao_empregabilidade  (municipio_codigo, ano PK,
+                                ideb_anos_iniciais, ideb_anos_finais, ideb_ensino_medio,
+                                desocupacao_uf, informalidade_uf, participacao_uf,
+                                nota_metodologica)
+```
+
+> **Transparência metodológica:** os campos `desocupacao_uf`, `informalidade_uf` e `participacao_uf` do mart representam **Pernambuco como estado** (PNAD Contínua não é representativa ao nível municipal). Essa limitação está registrada no campo `nota_metodologica` de cada linha.
 
 ---
 
-## Convenções de Dados
+## Interface Streamlit (`app.py`)
 
-### Formato de período
-- **Canônico**: `"2023T1"`, `"2023T2"`, `"2023T3"`, `"2023T4"` (trimestre sem zero à esquerda)
-- **Raw IBGE** (campo `periodo_raw`): `"202301"`, `"202302"`, `"202303"`, `"202304"`
+Três abas:
 
-### Valores de referência
-| Campo | Exemplos |
-|---|---|
-| `uf` | `"Pernambuco"`, `"São Paulo"`, `"Brasil"` |
-| `nivel_territorial` | `"Unidade da Federação"` (estados), `"Brasil"` (nacional) |
-| `sexo` | `"Total"`, `"Homens"`, `"Mulheres"` |
-| `variavel_codigo` | `"4096"` (participação), `"4099"` (desocupação), `"12466"` (informalidade) |
+| Aba | Conteúdo |
+|-----|----------|
+| **Pipeline ETL** | Trigger manual do pipeline PNAD com status em tempo real |
+| **AI Analyst** | Chat com GPT-4o-mini + ferramentas MCP para consultas em linguagem natural |
+| **Educação × Empregabilidade** | Análise visual completa: jornada de PE (2005–2023), correlação IDEB × desemprego, distribuição municipal, ranking Top 5 / Bottom 5 |
 
 ---
 
-## Servidor MCP — Exemplos de Consulta
+## Servidor MCP — Ferramentas Disponíveis
 
-Com o servidor MCP conectado ao Claude, você pode perguntar em linguagem natural:
+### PNAD (mercado de trabalho)
+- `consultar_pnad(variavel, uf, sexo, periodo)` — query parametrizada
+- `listar_periodos()` — trimestres disponíveis
+- `listar_ufs()` — estados com dados
+- `top_desocupacao(periodo, n)` — ranking de estados por desemprego
+- `comparar_sexo(variavel, uf, periodo)` — gap de gênero
 
-- *"Qual a taxa de desocupação das mulheres em Pernambuco no último trimestre disponível?"*
-- *"Compare a desocupação masculina e feminina no Brasil em 2023."*
-- *"Quais os 5 estados com maior desocupação no 1º trimestre de 2024?"*
+### Educação (IDEB)
+- `top_municipios_ideb(segmento, ano, top_n, ordenacao)` — ranking municipal
+- `resumo_educacao_pernambuco(ano)` — estatísticas descritivas + contexto PNAD
+- `evolucao_municipio_educacao(municipio, segmento)` — série temporal por município
+- `correlacao_educacao(ano)` — correlações de Pearson entre IDEB e empregabilidade
+- `melhor_relacao_educacao_empregabilidade(ano, top_n)` — municípios com melhor combinação
 
-O servidor MCP aceita os formatos `"2023T1"`, `"2023T01"`, `"202301"` e `"2023"` (ano) para o campo período — a normalização é feita internamente.
+O servidor aceita os formatos `"2023T1"`, `"2023T01"`, `"202301"` e `"2023"` para o campo período.
+
+---
+
+## Estratégia de Idempotência
+
+| Pipeline | Chave única | Mecanismo |
+|----------|-------------|-----------|
+| PNAD | MD5(`periodo_raw_uf_variavel_sexo`) | `update_one(upsert=True)` no MongoDB; `INSERT OR REPLACE` no SQLite |
+| Educação | MD5(`municipio_codigo_rede_segmento_ano`) | `INSERT OR REPLACE` no SQLite |
 
 ---
 
 ## Diferenciais Implementados
 
 - ✅ **Arquitetura Medalhão** — Bronze → Silver → Gold com contratos claros
+- ✅ **Dois domínios integrados** — PNAD (emprego estadual) + IDEB (educação municipal) no mesmo banco Gold
 - ✅ **Múltiplos bancos** — MongoDB Atlas (NoSQL) + SQLite (relacional Gold)
-- ✅ **POO com abstração** — Classes base abstratas para extratores e loaders
+- ✅ **POO com abstração** — Classes base abstratas para extractors e loaders
 - ✅ **Upsert idempotente** — Reexecução segura sem duplicação
-- ✅ **Retries configuráveis** — No extrator (HTTP) e no Prefect (tasks)
-- ✅ **Modelo estrela completo** — `dim_variavel` e `dim_uf` populadas em toda carga Gold
+- ✅ **Retries configuráveis** — No extrator HTTP e nas tasks Prefect
+- ✅ **Transparência metodológica** — Limitações de granularidade documentadas nos dados e na UI
+- ✅ **MCP Server** — 10 ferramentas analíticas para agentes de IA
