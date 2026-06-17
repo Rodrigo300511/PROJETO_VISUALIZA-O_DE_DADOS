@@ -5,3 +5,7 @@ prefect
 fastmcp
 streamlit
 tenacity
+pandas
+openpyxl
+scipy
+plotly

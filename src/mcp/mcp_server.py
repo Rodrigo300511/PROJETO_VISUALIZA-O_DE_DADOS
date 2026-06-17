@@ -5,11 +5,19 @@ Servidor MCP (Model Context Protocol) que expõe os indicadores curados
 da PNAD Contínua como tools consultáveis por um cliente de IA (ex: Claude).
 
 Tools disponíveis:
+PNAD Contínua (MongoDB Silver):
 1. consultar_pnad         — Consulta parametrizada (variável, UF, sexo, período)
 2. listar_periodos        — Lista todos os períodos disponíveis
 3. listar_ufs             — Lista todos os estados com dados
 4. top_desocupacao        — Ranking de estados por taxa de desocupação
 5. comparar_sexo          — Compara indicador entre Homens/Mulheres por período
+
+Educação × Empregabilidade (SQLite Gold — INEP / Pernambuco):
+6. top_municipios_ideb                    — Ranking de municípios por IDEB
+7. resumo_educacao_pernambuco             — Estatísticas descritivas + contexto PNAD estadual
+8. evolucao_municipio_educacao            — Série temporal IDEB para um município
+9. correlacao_educacao                    — Correlações entre indicadores educacionais
+10. melhor_relacao_educacao_empregabilidade — Municípios com maior IDEB + nota metodológica
 
 Uso:
     python src/mcp/mcp_server.py
@@ -28,6 +36,7 @@ Uso:
 import logging
 import os
 import re
+import sqlite3
 
 from dotenv import load_dotenv
 from fastmcp import FastMCP
@@ -54,6 +63,23 @@ _db = _client[os.getenv("MONGO_DB_NAME", "ibge_pnad")]
 _col = _db[os.getenv("MONGO_SILVER_COLLECTION", "silver_pnad_docs")]
 
 _MAX_RESULTS = 50  # Limite de segurança para não estourar o contexto da IA
+
+# ------------------------------------------------------------------
+# Conexão SQLite — Gold layer (educação)
+# ------------------------------------------------------------------
+
+_SQLITE_PATH = os.getenv("SQLITE_DB_PATH", "pnad_gold.db")
+
+
+def _sqlite_query(sql: str, params: tuple = ()) -> list[dict]:
+    """Executa uma query no SQLite Gold e retorna lista de dicts."""
+    try:
+        with sqlite3.connect(_SQLITE_PATH) as con:
+            con.row_factory = sqlite3.Row
+            cur = con.execute(sql, params)
+            return [dict(r) for r in cur.fetchall()]
+    except sqlite3.OperationalError as exc:
+        return [{"erro": str(exc), "dica": "Execute pipeline_educacao.py para carregar os dados educacionais."}]
 
 # ------------------------------------------------------------------
 # Tool 1 — Consulta parametrizada principal
@@ -297,6 +323,310 @@ def comparar_sexo(variavel: str, uf: str, periodo: str) -> list:
         {"chave": "brecha_genero_pp", "valor": brecha},
         {"chave": "interpretacao",    "valor": interpretacao},
     ]
+
+
+# ------------------------------------------------------------------
+# Tools de Educação — dados INEP (SQLite Gold)
+# ------------------------------------------------------------------
+
+@mcp.tool()
+def top_municipios_ideb(
+    segmento: str = "anos_iniciais",
+    ano: int = 2021,
+    top_n: int = 10,
+    ordenacao: str = "maior",
+) -> list:
+    """
+    Ranking dos municípios de Pernambuco por IDEB.
+
+    Args:
+        segmento:   'anos_iniciais' ou 'anos_finais' (padrão: anos_iniciais)
+        ano:        Ano do IDEB — disponíveis: 2005, 2007, 2009, 2011, 2013, 2015, 2017, 2019, 2021
+        top_n:      Quantidade de municípios a retornar (padrão: 10)
+        ordenacao:  'maior' (melhor IDEB) ou 'menor' (pior IDEB)
+
+    Returns:
+        Lista ordenada com município, IDEB observado, meta, e diferença meta vs realizado.
+
+    Exemplos:
+        - "Quais os 10 municípios de PE com maior IDEB nos anos iniciais em 2021?"
+          → top_municipios_ideb(segmento="anos_iniciais", ano=2021, top_n=10)
+        - "Quais os municípios com menor IDEB nos anos finais em 2019?"
+          → top_municipios_ideb(segmento="anos_finais", ano=2019, top_n=10, ordenacao="menor")
+    """
+    top_n = min(max(top_n, 1), 184)  # 184 = total de municípios em PE
+    order = "ASC" if ordenacao == "menor" else "DESC"
+
+    rows = _sqlite_query(
+        f"""
+        SELECT
+            municipio,
+            municipio_codigo,
+            rede,
+            ano,
+            ideb,
+            meta_ideb,
+            ROUND(ideb - meta_ideb, 2) AS diferenca_meta
+        FROM fato_educacao
+        WHERE segmento = ? AND ano = ? AND ideb IS NOT NULL
+        ORDER BY ideb {order}
+        LIMIT ?
+        """,
+        (segmento, ano, top_n),
+    )
+    if not rows or "erro" in (rows[0] if rows else {}):
+        return rows or [{"mensagem": f"Sem dados IDEB para {segmento}/{ano}."}]
+
+    for i, r in enumerate(rows, 1):
+        r["posicao"] = i
+    return rows
+
+
+@mcp.tool()
+def resumo_educacao_pernambuco(ano: int = 2021) -> dict:
+    """
+    Resumo estatístico da educação em Pernambuco: médias, extremos, dispersão.
+
+    Inclui nota metodológica sobre a granularidade dos dados de empregabilidade
+    (PNAD Contínua — nível estadual, não municipal).
+
+    Args:
+        ano: Ano de referência (padrão: 2021)
+
+    Returns:
+        Dict com estatísticas descritivas, contexto PNAD estadual e nota metodológica.
+    """
+    edu = _sqlite_query(
+        """
+        SELECT
+            segmento,
+            COUNT(*)            AS n_municipios,
+            ROUND(AVG(ideb), 2) AS ideb_medio,
+            ROUND(MIN(ideb), 2) AS ideb_minimo,
+            ROUND(MAX(ideb), 2) AS ideb_maximo,
+            ROUND(AVG(CASE WHEN ideb >= meta_ideb THEN 1.0 ELSE 0.0 END)*100, 1) AS pct_atingiu_meta
+        FROM fato_educacao
+        WHERE ano = ? AND ideb IS NOT NULL AND rede = 'Pública'
+        GROUP BY segmento
+        """,
+        (ano,),
+    )
+    pnad = _sqlite_query(
+        """
+        SELECT
+            ROUND(AVG(CASE WHEN variavel_codigo='4099'  THEN valor END), 2) AS desocupacao_pe,
+            ROUND(AVG(CASE WHEN variavel_codigo='12466' THEN valor END), 2) AS informalidade_pe,
+            ROUND(AVG(CASE WHEN variavel_codigo='4096'  THEN valor END), 2) AS participacao_pe,
+            GROUP_CONCAT(DISTINCT periodo) AS periodos_pnad
+        FROM fato_pnad
+        WHERE uf='Pernambuco' AND sexo='Total'
+          AND (periodo LIKE ? OR periodo LIKE ?)
+        """,
+        (f"{ano}T%", f"{ano}T0%"),
+    )
+
+    return {
+        "ano": ano,
+        "educacao_municipal_inep": edu if edu else [{"mensagem": "Sem dados educacionais para este ano."}],
+        "empregabilidade_estadual_pnad": pnad[0] if pnad else {},
+        "nota_metodologica": (
+            "Indicadores de empregabilidade (desocupação, informalidade, participação) "
+            "referem-se ao estado de Pernambuco como um todo — PNAD Contínua não é "
+            "representativa ao nível municipal. IDEB é municipal (INEP)."
+        ),
+    }
+
+
+@mcp.tool()
+def evolucao_municipio_educacao(
+    municipio: str,
+    segmento: str = "anos_iniciais",
+) -> list:
+    """
+    Série temporal do IDEB para um município de Pernambuco.
+
+    Args:
+        municipio: Nome parcial ou completo do município (ex: 'Recife', 'Caruaru')
+        segmento:  'anos_iniciais' ou 'anos_finais' (padrão: anos_iniciais)
+
+    Returns:
+        Lista ordenada por ano com IDEB observado, meta e diferença meta vs realizado.
+
+    Exemplo: "Como evoluiu o IDEB de Recife nos anos iniciais?"
+        → evolucao_municipio_educacao(municipio="Recife", segmento="anos_iniciais")
+    """
+    rows = _sqlite_query(
+        """
+        SELECT
+            municipio,
+            ano,
+            rede,
+            ideb,
+            meta_ideb,
+            ROUND(ideb - meta_ideb, 2) AS diferenca_meta
+        FROM fato_educacao
+        WHERE municipio LIKE ? AND segmento = ? AND ideb IS NOT NULL
+        ORDER BY municipio, ano
+        """,
+        (f"%{municipio}%", segmento),
+    )
+    if not rows:
+        return [{"mensagem": f"Município '{municipio}' não encontrado nos dados educacionais."}]
+    return rows
+
+
+@mcp.tool()
+def correlacao_educacao(ano: int = 2021) -> dict:
+    """
+    Análise de correlação entre indicadores educacionais de PE.
+
+    Calcula correlações de Pearson entre IDEB, taxas de aprovação/abandono e
+    distorção idade-série para os municípios de Pernambuco no ano informado.
+
+    Inclui interpretação e nota metodológica sobre limitação do cruzamento com PNAD.
+
+    Args:
+        ano: Ano de referência (padrão: 2021)
+
+    Returns:
+        Dict com correlações calculadas, interpretações e alertas metodológicos.
+    """
+    rows = _sqlite_query(
+        """
+        SELECT
+            ideb_anos_iniciais,
+            ideb_anos_finais,
+            taxa_aprovacao,
+            taxa_abandono,
+            taxa_reprovacao,
+            distorcao_idade_serie,
+            municipio
+        FROM mart_educacao_empregabilidade
+        WHERE ano = ?
+          AND ideb_anos_iniciais IS NOT NULL
+        ORDER BY municipio
+        """,
+        (ano,),
+    )
+
+    if not rows or "erro" in (rows[0] if rows else {}):
+        return {
+            "mensagem": f"Sem dados suficientes para {ano}. Execute pipeline_educacao.py.",
+            "ano": ano,
+        }
+
+    # Calcula correlações manualmente (sem numpy/scipy no MCP server)
+    def pearson(xs, ys):
+        n = len(xs)
+        if n < 5:
+            return None
+        xm = sum(xs) / n
+        ym = sum(ys) / n
+        num   = sum((x - xm) * (y - ym) for x, y in zip(xs, ys))
+        den_x = sum((x - xm) ** 2 for x in xs) ** 0.5
+        den_y = sum((y - ym) ** 2 for y in ys) ** 0.5
+        if den_x == 0 or den_y == 0:
+            return None
+        return round(num / (den_x * den_y), 3)
+
+    def col(key):
+        return [r[key] for r in rows if r.get(key) is not None]
+
+    def pair(key_x, key_y):
+        pairs = [(r[key_x], r[key_y]) for r in rows
+                 if r.get(key_x) is not None and r.get(key_y) is not None]
+        if len(pairs) < 5:
+            return None, len(pairs)
+        xs, ys = zip(*pairs)
+        return pearson(list(xs), list(ys)), len(pairs)
+
+    def interpreta(r):
+        if r is None:
+            return "insuficiente"
+        a = abs(r)
+        d = "positiva" if r > 0 else "negativa"
+        f = "forte" if a >= 0.7 else ("moderada" if a >= 0.4 else "fraca")
+        return f"{d} {f} (r={r})"
+
+    r_ideb_abandono, n1  = pair("ideb_anos_iniciais", "taxa_abandono")
+    r_ideb_aprovacao, n2 = pair("ideb_anos_iniciais", "taxa_aprovacao")
+    r_ideb_ini_fin, n3   = pair("ideb_anos_iniciais", "ideb_anos_finais")
+    r_ideb_distorcao, n4 = pair("ideb_anos_iniciais", "distorcao_idade_serie")
+
+    return {
+        "ano": ano,
+        "n_municipios": len(rows),
+        "correlacoes": {
+            "ideb_iniciais_x_abandono":   {"r": r_ideb_abandono,   "n": n1, "interpretacao": interpreta(r_ideb_abandono)},
+            "ideb_iniciais_x_aprovacao":  {"r": r_ideb_aprovacao,  "n": n2, "interpretacao": interpreta(r_ideb_aprovacao)},
+            "ideb_iniciais_x_finais":     {"r": r_ideb_ini_fin,    "n": n3, "interpretacao": interpreta(r_ideb_ini_fin)},
+            "ideb_iniciais_x_distorcao":  {"r": r_ideb_distorcao,  "n": n4, "interpretacao": interpreta(r_ideb_distorcao)},
+        },
+        "nota_metodologica": (
+            "Correlações calculadas entre indicadores educacionais municipais (INEP). "
+            "NÃO cruzamos IDEB municipal com desocupação PNAD porque a PNAD não é "
+            "representativa ao nível municipal — todos os municípios teriam o mesmo "
+            "valor estadual, produzindo correlação espúria."
+        ),
+    }
+
+
+@mcp.tool()
+def melhor_relacao_educacao_empregabilidade(ano: int = 2021, top_n: int = 10) -> dict:
+    """
+    Identifica municípios de PE com melhor desempenho educacional relativo.
+
+    Como a PNAD Contínua não é representativa ao nível municipal, não é possível
+    calcular uma relação direta educação↔emprego por município. Esta ferramenta
+    rankeia municípios por IDEB e exibe o contexto estadual de empregabilidade
+    de PE, com nota metodológica clara.
+
+    Args:
+        ano:   Ano de referência (padrão: 2021)
+        top_n: Municípios a exibir (padrão: 10)
+
+    Returns:
+        Dict com top municípios por IDEB + contexto estadual PNAD + explicação metodológica.
+    """
+    top_municipios = _sqlite_query(
+        f"""
+        SELECT
+            m.municipio,
+            m.ideb_anos_iniciais,
+            m.ideb_anos_finais,
+            m.taxa_aprovacao,
+            m.taxa_abandono,
+            m.desocupacao_uf,
+            m.informalidade_uf,
+            m.periodo_pnad
+        FROM mart_educacao_empregabilidade m
+        WHERE m.ano = ? AND m.ideb_anos_iniciais IS NOT NULL
+        ORDER BY m.ideb_anos_iniciais DESC
+        LIMIT ?
+        """,
+        (ano, top_n),
+    )
+
+    return {
+        "pergunta_respondida": (
+            "Municípios com maior IDEB em Pernambuco — a relação direta com "
+            "empregabilidade municipal não é calculável porque a PNAD Contínua "
+            "não produz estimativas municipais."
+        ),
+        "top_municipios_por_ideb": top_municipios if top_municipios else [],
+        "contexto_estadual_pe": {
+            "desocupacao":   top_municipios[0].get("desocupacao_uf")   if top_municipios else None,
+            "informalidade": top_municipios[0].get("informalidade_uf") if top_municipios else None,
+            "periodo_pnad":  top_municipios[0].get("periodo_pnad")     if top_municipios else None,
+        },
+        "nota_metodologica": (
+            "Os campos desocupacao_uf e informalidade_uf são iguais para todos os "
+            "municípios — representam Pernambuco como estado (PNAD Contínua). "
+            "Para análise da relação educação × empregabilidade ao nível municipal, "
+            "seria necessário usar o Censo Demográfico (disponível apenas a cada 10 anos) "
+            "ou Rais/Caged por município."
+        ),
+    }
 
 
 # ------------------------------------------------------------------
